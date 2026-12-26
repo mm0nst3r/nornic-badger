@@ -271,6 +271,18 @@ func TestCloseBuilder(t *testing.T) {
 	})
 }
 
+// The goroutines of a builder follow the limit of the process, for every codec.
+func TestBuilderGoroutinesFollowGOMAXPROCS(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	forEachTableKind(func(kind tableKind) {
+		opts := kind.options(t)
+		before := runtime.NumGoroutine()
+		b := NewTableBuilder(opts)
+		require.LessOrEqual(t, runtime.NumGoroutine()-before, 2, kind)
+		b.Close()
+	})
+}
+
 // BenchmarkBuilderTable builds tables of 4 MiB input one after the other, like a compaction.
 func BenchmarkBuilderTable(b *testing.B) {
 	for _, codec := range []options.CompressionType{options.None, options.Snappy, options.ZSTD} {
