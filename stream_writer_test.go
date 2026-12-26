@@ -12,10 +12,13 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"runtime"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/dgraph-io/badger/v4/options"
 	"github.com/dgraph-io/badger/v4/pb"
 	"github.com/dgraph-io/badger/v4/y"
 	"github.com/dgraph-io/ristretto/v2/z"
@@ -388,6 +391,39 @@ func TestStreamWriterCancel(t *testing.T) {
 		require.NoError(t, sw1.Prepare())
 		defer sw1.Cancel()
 		sw1.Flush()
+	})
+}
+
+// The tables that streams have begun, with their goroutines, must not outlive Cancel.
+func TestStreamWriterCancelClosesBuilders(t *testing.T) {
+	opt := getTestOptions("")
+	opt.Compression = options.Snappy
+	runBadgerTest(t, &opt, func(t *testing.T, db *DB) {
+		goroutines := runtime.NumGoroutine()
+		sw := db.NewStreamWriter()
+		require.NoError(t, sw.Prepare())
+		buf := z.NewBuffer(1<<20, "test")
+		defer func() { require.NoError(t, buf.Release()) }()
+		for stream := uint32(1); stream <= 3; stream++ {
+			for i := range 100 {
+				KVToBuffer(&pb.KV{Key: fmt.Appendf(nil, "%d/%03d", stream, i),
+					Value: make([]byte, 1000), Version: 1, StreamId: stream}, buf)
+			}
+		}
+		require.NoError(t, sw.Write(buf))
+		sw.Cancel()
+		require.Len(t, sw.writers, 3)
+		for _, writer := range sw.writers {
+			require.True(t, writer.builder.Empty())
+		}
+		for range 1000 { // The database starts its own goroutines again and others end.
+			if runtime.NumGoroutine() <= goroutines {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		require.LessOrEqual(t, runtime.NumGoroutine(), goroutines)
+		sw.Cancel() // As a deferred call would do.
 	})
 }
 
