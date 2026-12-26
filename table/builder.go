@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -25,7 +26,6 @@ import (
 	"github.com/dgraph-io/badger/v4/options"
 	"github.com/dgraph-io/badger/v4/pb"
 	"github.com/dgraph-io/badger/v4/y"
-	"github.com/dgraph-io/ristretto/v2/z"
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
@@ -60,10 +60,47 @@ func (h *header) Decode(buf []byte) {
 	copy(((*[headerSize]byte)(unsafe.Pointer(h))[:]), buf[:headerSize])
 }
 
-// bblock represents a block that is being compressed/encrypted in the background.
+// freeBuffers holds the memory that builders have given back, by the class of its size. Raw
+// blocks and the output of compressors return as soon as they have been read for the last
+// time, records when their table has been copied. The garbage collector empties the pools of
+// an idle store.
+var freeBuffers [128]sync.Pool
+
+// bufferClass has four classes between two powers of two, so a buffer is at most a quarter
+// larger than what was asked for.
+func bufferClass(size int) (class, length int) {
+	last := max(size, 8) - 1
+	shift := bits.Len(uint(last)) - 3
+	steps := last >> shift // From 4 to 7, one less than what the buffer has.
+	return 4*shift + steps - 4, (steps + 1) << shift
+}
+
+// takeBuffer returns a buffer of at least size bytes with any content.
+func takeBuffer(size int) *[]byte {
+	class, length := bufferClass(size)
+	if buf, ok := freeBuffers[class].Get().(*[]byte); ok {
+		return buf
+	}
+	buf := make([]byte, length)
+	return &buf
+}
+
+func returnBuffer(buf *[]byte) {
+	class, _ := bufferClass(len(*buf))
+	freeBuffers[class].Put(buf)
+}
+
+// recordPageSize is the size of the buffers that small records share. If each page were
+// larger than the one before, up to half of a table's memory would lie unused.
+const recordPageSize = 256 << 10
+
+// bblock represents a block of the table. Its data is the raw block first and then the
+// record, which is what the file will hold. A record takes no more than its own length and
+// lives until the table has been copied.
 type bblock struct {
 	columns      []columnar.Span
 	data         []byte
+	buffer       *[]byte  // Where data goes back to. Nil if data is the record.
 	baseKey      []byte   // Base key for the current block.
 	entryOffsets []uint32 // Offsets of entries present in current block.
 	end          int      // Points to the end offset of the block.
@@ -72,8 +109,6 @@ type bblock struct {
 
 // Builder is used in building a table.
 type Builder struct {
-	// Typically tens or hundreds of meg. This is for one single file.
-	alloc            *z.Allocator
 	curBlock         *bblock
 	compressedSize   atomic.Uint32
 	uncompressedSize atomic.Uint32
@@ -89,25 +124,44 @@ type Builder struct {
 	wg        sync.WaitGroup
 	blockChan chan *bblock
 	blockList []*bblock
+
+	// Memory of the records, given back by Close.
+	pageLock sync.Mutex
+	pages    []*[]byte
+	freePage []byte // What is left of the last page for small records.
+}
+
+// recordSpace returns room for size bytes of the table.
+func (b *Builder) recordSpace(size int) []byte {
+	b.pageLock.Lock()
+	defer b.pageLock.Unlock()
+	if size > recordPageSize/8 { // It could leave too much of a shared page unused.
+		page := takeBuffer(size)
+		b.pages = append(b.pages, page)
+		return (*page)[:size:size]
+	}
+	if len(b.freePage) < size {
+		page := takeBuffer(recordPageSize)
+		b.pages = append(b.pages, page)
+		b.freePage = *page
+	}
+	space := b.freePage[:size:size]
+	b.freePage = b.freePage[size:]
+	return space
 }
 
 func (b *Builder) allocate(need int) []byte {
 	bb := b.curBlock
 	if len(bb.data[bb.end:]) < need {
-		tmp := b.alloc.Allocate(blockGrowthSize(len(bb.data), bb.end+need, b.alloc.MaxAlloc()))
-		copy(tmp, bb.data)
-		bb.data = tmp
+		grown := b.newBlock(max(2*len(bb.data), bb.end+need+padding), nil)
+		copy(grown.data, bb.data[:bb.end])
+		if bb.buffer != nil {
+			returnBuffer(bb.buffer)
+		}
+		bb.data, bb.buffer = grown.data, grown.buffer
 	}
 	bb.end += need
 	return bb.data[bb.end-need : bb.end]
-}
-
-func blockGrowthSize(current, required, limit int) int {
-	if required >= limit {
-		return required // The allocator rejects requests larger than its limit.
-	}
-	// Near the ceiling, reserve as much footer space as the allocator permits.
-	return max(2*min(current, limit/2), required+min(padding, limit-required))
 }
 
 // append appends to curBlock.data
@@ -116,27 +170,14 @@ func (b *Builder) append(data []byte) {
 	y.AssertTrue(len(data) == copy(dst, data))
 }
 
-const maxAllocatorInitialSz = 256 << 20
-
 // NewTableBuilder makes a new TableBuilder.
 func NewTableBuilder(opts Options) *Builder {
-	sz := int(opts.TableSize)
-	if sz > maxAllocatorInitialSz {
-		sz = maxAllocatorInitialSz
-	}
-	b := &Builder{
-		alloc: opts.AllocPool.Get(sz, "TableBuilder"),
-		opts:  &opts,
-	}
-	b.alloc.Tag = "Builder"
-	b.curBlock = &bblock{
-		data: b.alloc.Allocate(opts.BlockSize + padding),
-	}
+	b := &Builder{opts: &opts}
+	b.curBlock = b.newBlock(opts.BlockSize+padding, nil)
 	b.opts.tableCapacity = uint64(float64(b.opts.TableSize) * 0.95)
 
-	// If encryption or compression is not enabled, do not start compression/encryption goroutines
-	// and write directly to the buffer.
-	if b.opts.Compression == options.None && b.opts.DataKey == nil {
+	// If encryption or compression is not enabled, do not start compression/encryption goroutines.
+	if b.storesRawBlocks() {
 		return b
 	}
 
@@ -153,6 +194,20 @@ func NewTableBuilder(opts Options) *Builder {
 	return b
 }
 
+// storesRawBlocks tells whether the file takes the raw blocks as they are.
+func (b *Builder) storesRawBlocks() bool {
+	return b.opts.Compression == options.None && b.opts.DataKey == nil
+}
+
+// newBlock returns an empty raw block with room for size bytes.
+func (b *Builder) newBlock(size int, entryOffsets []uint32) *bblock {
+	if b.storesRawBlocks() {
+		return &bblock{data: b.recordSpace(size), entryOffsets: entryOffsets}
+	}
+	buf := takeBuffer(size)
+	return &bblock{data: *buf, buffer: buf, entryOffsets: entryOffsets}
+}
+
 func maxEncodedLen(ctype options.CompressionType, sz int) int {
 	switch ctype {
 	case options.Snappy:
@@ -167,53 +222,66 @@ func maxEncodedLen(ctype options.CompressionType, sz int) int {
 
 func (b *Builder) handleBlock() {
 	defer b.wg.Done()
-
-	doCompress := b.opts.Compression != options.None
 	for item := range b.blockChan {
-		// Extract the block.
-		blockBuf := item.data[:item.end]
-		// Compress the block.
-		if doCompress {
-			var out []byte
-			var err error
-			if b.opts.Compression == options.NornicColumnar {
-				encoded, e := compressColumnarBlock(blockBuf, b.opts.ZSTDCompressionLevel, item.columns)
-				err = e
-				if e == nil {
-					out = b.alloc.Allocate(len(encoded))
-					copy(out, encoded)
-				}
-			} else {
-				out, err = b.compressData(blockBuf)
-			}
-			item.columns = nil
-			y.Check(err)
-			blockBuf = out
-		}
-		if b.shouldEncrypt() {
-			// Compression has consumed the raw block, or blockBuf starts at
-			// item.data[0] and both ciphers can encrypt it in place.
-			out, err := b.encryptInto(blockBuf, item.data, encryptedDataBlock, item.ordinal)
-			y.Check(y.Wrapf(err, "Error while encrypting block in table builder."))
-			blockBuf = out
-		}
+		record, err := b.encodeBlock(item)
+		y.Check(y.Wrapf(err, "Error while encoding block in table builder."))
 
-		// BlockBuf should always less than or equal to allocated space. If the blockBuf is greater
-		// than allocated space that means the data from this block cannot be stored in its
-		// existing location.
-		allocatedSpace := maxEncodedLen(b.opts.Compression, (item.end)) + padding + 1
-		y.AssertTrue(len(blockBuf) <= allocatedSpace)
-
-		// blockBuf was allocated on allocator. So, we don't need to copy it over.
-		item.data = blockBuf
-		item.end = len(blockBuf)
-		b.compressedSize.Add(uint32(len(blockBuf)))
+		returnBuffer(item.buffer)
+		item.buffer, item.columns = nil, nil
+		item.data, item.end = record, len(record)
+		b.compressedSize.Add(uint32(len(record)))
 	}
 }
 
-// Close closes the TableBuilder.
+// encodeBlock compresses and encrypts a raw block. The result shares no memory with it.
+func (b *Builder) encodeBlock(item *bblock) ([]byte, error) {
+	data := item.data[:item.end]
+	var err error
+	switch codec := b.opts.Compression; codec {
+	case options.None:
+	case options.Snappy, options.ZSTD:
+		// The compressors need room for the worst case, the record only for what comes out.
+		buf := takeBuffer(maxEncodedLen(codec, len(data)))
+		defer returnBuffer(buf)
+		if codec == options.Snappy {
+			data = s2.EncodeSnappy(*buf, data)
+		} else {
+			data, err = y.ZSTDCompress(*buf, data, b.opts.ZSTDCompressionLevel)
+		}
+	case options.NornicColumnar:
+		data, err = compressColumnarBlock(data, b.opts.ZSTDCompressionLevel, item.columns)
+	default:
+		err = errors.New("Unsupported compression type")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if b.shouldEncrypt() {
+		return b.encrypt(data, encryptedDataBlock, item.ordinal)
+	}
+	record := b.recordSpace(len(data))
+	copy(record, data)
+	return record, nil
+}
+
+// waitForRecords returns once every finished block has its record. None can follow.
+func (b *Builder) waitForRecords() {
+	if b.blockChan != nil {
+		close(b.blockChan)
+		b.wg.Wait()
+		b.blockChan = nil
+	}
+}
+
+// Close closes the TableBuilder and lets go of the table. CreateTable and Finish do so once
+// they have copied it. The owner can always call it, also in the middle of a build.
 func (b *Builder) Close() {
-	b.opts.AllocPool.Return(b.alloc)
+	b.waitForRecords() // The goroutines of an abandoned builder end here.
+	b.curBlock, b.blockList, b.keyHashes = nil, nil, nil
+	for _, page := range b.pages {
+		returnBuffer(page)
+	}
+	b.pages, b.freePage = nil, nil
 }
 
 // Empty returns whether it's empty.
@@ -376,13 +444,16 @@ func (b *Builder) addInternal(key []byte, value y.ValueStruct, valueLen uint32, 
 		}
 		b.finishBlock()
 		// The first key has no shared prefix. Reserve its entire entry
-		// before writing the header, as the arena cannot free a short block.
+		// before writing the header, so that the block need not grow.
 		required := int(headerSize) + len(key) + int(value.EncodedSize())
 		size := b.opts.BlockSize + padding
 		if required > size {
-			size = blockGrowthSize(0, required, b.alloc.MaxAlloc())
+			size = required + padding
 		}
-		b.curBlock = &bblock{data: b.alloc.Allocate(size)}
+		// The finished block contains its offsets, so the next one can use their space.
+		offsets := b.curBlock.entryOffsets[:0]
+		b.curBlock.entryOffsets = nil
+		b.curBlock = b.newBlock(size, offsets)
 	}
 	b.addHelper(key, value, valueLen)
 }
@@ -397,7 +468,7 @@ func (b *Builder) addInternal(key []byte, value y.ValueStruct, valueLen uint32, 
 func (b *Builder) ReachedCapacity() bool {
 	// If encryption/compression is enabled then use the compressed size.
 	sumBlockSizes := b.compressedSize.Load()
-	if b.opts.Compression == options.None && b.opts.DataKey == nil {
+	if b.storesRawBlocks() {
 		sumBlockSizes = b.uncompressedSize.Load()
 	}
 	blocksSize := sumBlockSizes + // actual length of current buffer
@@ -430,6 +501,7 @@ func (b *Builder) Finish() []byte {
 	buf := make([]byte, bd.Size)
 	written := bd.Copy(buf)
 	y.AssertTrue(written == len(buf))
+	b.Close()
 	return buf
 }
 
@@ -438,7 +510,6 @@ type buildData struct {
 	index     []byte
 	checksum  []byte
 	Size      int
-	alloc     *z.Allocator
 }
 
 func (bd *buildData) Copy(dst []byte) int {
@@ -456,19 +527,12 @@ func (bd *buildData) Copy(dst []byte) int {
 
 func (b *Builder) Done() buildData {
 	b.finishBlock() // This will never start a new block.
-	if b.blockChan != nil {
-		close(b.blockChan)
-	}
-	// Wait for block handler to finish.
-	b.wg.Wait()
+	b.waitForRecords()
 
 	if len(b.blockList) == 0 {
 		return buildData{}
 	}
-	bd := buildData{
-		blockList: b.blockList,
-		alloc:     b.alloc,
-	}
+	bd := buildData{blockList: b.blockList}
 
 	var f y.Filter
 	if b.opts.BloomFalsePositive > 0 {
@@ -524,17 +588,6 @@ func (b *Builder) Opts() *Options {
 // encrypt will encrypt the given data and appends IV to the end of the encrypted data.
 // This should be only called only after checking shouldEncrypt method.
 func (b *Builder) encrypt(data []byte, kind encryptedRecordKind, ordinal uint32) ([]byte, error) {
-	return b.encryptInto(data, nil, kind, ordinal)
-}
-
-// reusable is the block's owned length and must start at data[0] or be disjoint from data.
-func (b *Builder) encryptInto(data, reusable []byte, kind encryptedRecordKind, ordinal uint32) ([]byte, error) {
-	output := func(size int) []byte {
-		if size <= len(reusable) {
-			return reusable[:size:size]
-		}
-		return b.alloc.Allocate(size)
-	}
 	if b.DataKey().EncryptionAlgo == pb.EncryptionAlgo_xchacha20_poly1305 {
 		if len(b.DataKey().Data) != chacha20poly1305.KeySize {
 			return nil, fmt.Errorf("XChaCha20-Poly1305 data key must be 32 bytes")
@@ -547,7 +600,7 @@ func (b *Builder) encryptInto(data, reusable []byte, kind encryptedRecordKind, o
 		if err != nil {
 			return nil, err
 		}
-		dst := output(len(data) + aead.Overhead() + len(nonce))
+		dst := b.recordSpace(len(data) + aead.Overhead() + len(nonce))
 		aad := encryptedRecordAAD(kind, ordinal)
 		sealed := aead.Seal(dst[:0], nonce[:], data, aad[:])
 		copy(dst[len(sealed):], nonce[:])
@@ -561,7 +614,7 @@ func (b *Builder) encryptInto(data, reusable []byte, kind encryptedRecordKind, o
 		return data, y.Wrapf(err, "Error while generating IV in Builder.encrypt")
 	}
 	needSz := len(data) + len(iv)
-	dst := output(needSz)
+	dst := b.recordSpace(needSz)
 
 	if err = y.XORBlock(dst[:len(data)], data, b.DataKey().Data, iv); err != nil {
 		return data, y.Wrapf(err, "Error while encrypting in Builder.encrypt")
@@ -575,32 +628,6 @@ func (b *Builder) encryptInto(data, reusable []byte, kind encryptedRecordKind, o
 // We encrypt only if the data key exist. Otherwise, not.
 func (b *Builder) shouldEncrypt() bool {
 	return b.opts.DataKey != nil
-}
-
-// compressData compresses the given data.
-func (b *Builder) compressData(data []byte) ([]byte, error) {
-	if b.opts.Compression == options.NornicColumnar {
-		encoded, err := compressColumnarBlock(data, b.opts.ZSTDCompressionLevel)
-		if err != nil {
-			return nil, err
-		}
-		dst := b.alloc.Allocate(len(encoded))
-		copy(dst, encoded)
-		return dst, nil
-	}
-	switch b.opts.Compression {
-	case options.None:
-		return data, nil
-	case options.Snappy:
-		sz := s2.MaxEncodedLen(len(data))
-		dst := b.alloc.Allocate(sz)
-		return s2.EncodeSnappy(dst, data), nil
-	case options.ZSTD:
-		sz := y.ZSTDCompressBound(len(data))
-		dst := b.alloc.Allocate(sz)
-		return y.ZSTDCompress(dst, data, b.opts.ZSTDCompressionLevel)
-	}
-	return nil, errors.New("Unsupported compression type")
 }
 
 func (b *Builder) buildIndex(bloom []byte) ([]byte, uint32) {

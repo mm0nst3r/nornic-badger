@@ -138,7 +138,7 @@ func columnarTestBlock(t *testing.T) []byte {
 		builder.Add(y.KeyWithTs([]byte(fmt.Sprintf("key/%04d", i)), uint64(i)), y.ValueStruct{Value: bytes.Repeat([]byte{byte(i)}, 100)}, 0)
 	}
 	builder.finishBlock()
-	return builder.blockList[0].data[:builder.blockList[0].end]
+	return bytes.Clone(builder.blockList[0].data[:builder.blockList[0].end])
 }
 
 // columnarFrameHeader returns a Zstd frame header without block data. When size

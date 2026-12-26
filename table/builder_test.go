@@ -303,16 +303,6 @@ func TestEmptyBuilder(t *testing.T) {
 
 }
 
-func TestBlockGrowthAtAllocatorLimit(t *testing.T) {
-	limit := new(z.Allocator).MaxAlloc()
-	for _, remaining := range []int{padding + 1, padding, padding - 1, 20, 1, 0} {
-		required := limit - remaining
-		require.Equal(t, required+min(remaining, padding), blockGrowthSize(4096, required, limit))
-	}
-	// An oversized request must still reach the allocator and be rejected.
-	require.Equal(t, limit+1, blockGrowthSize(4096, limit+1, limit))
-}
-
 func TestBlockKeepsStorageThroughFooter(t *testing.T) {
 	for _, n := range []int{128, 4 << 10, (4 << 10) + padding, 64 << 10, 192 << 10} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
@@ -343,7 +333,6 @@ func TestBlockKeepsStorageThroughFooter(t *testing.T) {
 
 func TestRolloverFirstValueCapacity(t *testing.T) {
 	opts := getTestTableOptions()
-	opts.TableSize = 2 << 20 // Keep both blocks on one arena page for exact accounting.
 	opts.Compression = options.None
 	key := y.KeyWithTs([]byte("next"), 1)
 	initial := opts.BlockSize + padding
@@ -353,13 +342,11 @@ func TestRolloverFirstValueCapacity(t *testing.T) {
 			b := NewTableBuilder(opts)
 			defer b.Close()
 			b.Add(y.KeyWithTs([]byte("first"), 1), y.ValueStruct{Value: make([]byte, opts.BlockSize)}, 0)
-			start := b.alloc.Size()
 			v := y.ValueStruct{Value: bytes.Repeat([]byte("z"), n)}
 			b.AddStaleKey(key, v, 0)
 			require.Len(t, b.blockList, 1)
 			require.Equal(t, []uint32{0}, b.curBlock.entryOffsets)
 			require.Equal(t, n+overhead, b.curBlock.end)
-			require.Equal(t, len(b.curBlock.data), b.alloc.Size()-start, "rollover discarded arena space")
 			require.LessOrEqual(t, len(b.curBlock.data), max(initial, n+overhead+padding))
 		})
 	}
